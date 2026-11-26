@@ -1,0 +1,25 @@
+[Unit]
+Description=ttw - соцсеть в стиле твиттера
+After=network.target
+
+[Service]
+Type=simple
+User=ttw
+Group=ttw
+WorkingDirectory=/opt/ttw
+# Путь к node проверь командой: which node
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server.js
+Environment=PORT=3000
+Environment=DATA_DIR=/var/lib/ttw
+Environment=COOKIE_SECURE=1
+Restart=always
+RestartSec=3
+
+# Немного защиты процесса
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ttw
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
