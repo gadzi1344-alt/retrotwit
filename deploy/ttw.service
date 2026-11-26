@@ -12,6 +12,7 @@ ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server.js
 Environment=PORT=3000
 Environment=DATA_DIR=/var/lib/ttw
 Environment=COOKIE_SECURE=1
+# Uncomment and set after the account exists: Environment=ADMIN_USERNAME=your_login
 Restart=always
 RestartSec=3
 

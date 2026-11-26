@@ -5,6 +5,7 @@ let authMode = 'login';
 let authErr = '';
 let flash = '';         // сообщение об ошибке действия
 const viewed = new Set();
+let focusReply = false;
 
 async function api(method, url, body) {
   const opts = { method, headers: {} };
@@ -39,6 +40,11 @@ function avClass(name) {
   for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) | 0;
   return Math.abs(h) % 2 ? 'av dark' : 'av';
 }
+function avatarMarkup(user, extraClass = '') {
+  const classes = [avClass(user.username), user.avatar ? 'photo' : '', extraClass].filter(Boolean).join(' ');
+  return `<div class="${classes}">${user.avatar ? `<img src="${esc(user.avatar)}" alt="">` : esc(initial(user.name))}</div>`;
+}
+const prefixMarkup = (prefix) => prefix ? `<span class="prefix">${esc(prefix)}</span> ` : '';
 function ago(ts) {
   const s = Math.floor((Date.now() - ts) / 1000);
   if (s < 60) return 'только что';
@@ -58,13 +64,13 @@ function trackViews(ids) {
 function card(t, detail) {
   const mine = me && me.username === t.user;
   return `<article class="tw">
-    <div class="${avClass(t.user)}">${esc(initial(t.name))}</div>
+    ${avatarMarkup(t)}
     <div class="bd">
-      <div class="hd"><a href="#u/${esc(t.user)}"><b>${esc(t.name)}</b></a> <span class="mut">@${esc(t.user)} · ${ago(t.ts)}</span></div>
+      <div class="hd"><a href="#u/${esc(t.user)}"><b>${esc(t.name)}</b></a> <span class="mut">${prefixMarkup(t.prefix)}@${esc(t.user)} · ${ago(t.ts)}</span></div>
       <div class="txt ${detail ? '' : 'click'}" ${detail ? '' : `data-act="open" data-id="${t.id}"`}>${esc(t.text)}</div>
       <div class="acts">
         <button class="lnk" data-act="like" data-id="${t.id}" title="Нравится">${ic('heart', t.liked)} ${t.likes}</button>
-        <button class="lnk" data-act="open" data-id="${t.id}" title="Ответы">${ic('comment')} ${t.comments}</button>
+        <button class="lnk" data-act="open" data-focus-reply="1" data-id="${t.id}" title="Ответы">${ic('comment')} ${t.comments}</button>
         <span title="Просмотры">${ic('eye')} ${t.views}</span>
         ${mine ? `<button class="lnk" data-act="del" data-id="${t.id}">удалить</button>` : ''}
       </div>
@@ -78,6 +84,7 @@ function header() {
     <nav>
       <a href="#">Главная</a>
       <a href="#u/${esc(me.username)}">Профиль</a>
+      ${me.isAdmin ? '<a href="#admin">Админ-панель</a>' : ''}
       <button data-act="logout">Выйти</button>
     </nav>
   </header>`;
@@ -101,9 +108,9 @@ async function tweetView(id) {
   trackViews([tweet.id]);
   const replies = comments.length
     ? comments.map((c) => `<article class="tw" style="padding-left:12px">
-        <div class="${avClass(c.user)}" style="width:36px;height:36px;font-size:15px">${esc(initial(c.name))}</div>
+        ${avatarMarkup(c, 'small')}
         <div class="bd">
-          <div class="hd"><a href="#u/${esc(c.user)}"><b>${esc(c.name)}</b></a> <span class="mut">@${esc(c.user)} · ${ago(c.ts)}</span></div>
+          <div class="hd"><a href="#u/${esc(c.user)}"><b>${esc(c.name)}</b></a> <span class="mut">${prefixMarkup(c.prefix)}@${esc(c.user)} · ${ago(c.ts)}</span></div>
           <div class="txt">${esc(c.text)}</div>
           ${me && me.username === c.user ? `<button class="lnk" data-act="delc" data-cid="${c.id}">удалить</button>` : ''}
         </div>
@@ -119,18 +126,53 @@ async function tweetView(id) {
 async function profileView(username) {
   const { user, stats, tweets } = await api('GET', `/api/users/${encodeURIComponent(username)}`);
   trackViews(tweets.map((t) => t.id));
+  const ownProfile = me && me.username === user.username;
+  const editProfile = ownProfile ? `<details class="card edit-profile">
+      <summary>Редактировать профиль</summary>
+      <form data-form="profile">
+        <label for="profile-name">Имя</label>
+        <input id="profile-name" name="name" maxlength="30" value="${esc(user.name)}" required>
+        <label for="profile-avatar">Аватар (PNG, JPG, WEBP или GIF; до 512 КБ)</label>
+        <input id="profile-avatar" name="avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+        <label class="check"><input type="checkbox" name="removeAvatar" value="1"> Удалить текущий аватар</label>
+        <div class="row"><span></span><button class="solid" type="submit">Сохранить</button></div>
+      </form>
+    </details>` : '';
   return `<div class="card">
-      <div class="row"><div class="${avClass(user.username)}" style="width:72px;height:72px;font-size:30px">${esc(initial(user.name))}</div>
+      <div class="row">${avatarMarkup(user, 'profile-avatar')}
       <span class="mut">с ${new Date(user.joined).toLocaleDateString('ru-RU')}</span></div>
-      <div style="margin-top:10px"><div style="font-size:18px"><b>${esc(user.name)}</b></div><div class="mut">@${esc(user.username)}</div></div>
+      <div style="margin-top:10px"><div style="font-size:18px"><b>${esc(user.name)}</b></div><div class="mut">${prefixMarkup(user.prefix)}@${esc(user.username)}</div></div>
       <div class="stats">
         <span><b>${stats.tweets}</b> твитов</span>
         <span><b>${stats.likes}</b> лайков</span>
         <span><b>${stats.views}</b> просмотров</span>
       </div>
-    </div>
+    </div>${editProfile}
     <h2>Твиты</h2>` +
     (tweets.length ? tweets.map((t) => card(t, false)).join('') : '<div class="empty">Твитов пока нет.</div>');
+}
+
+async function adminView(search = '') {
+  if (!me.isAdmin) throw new Error('Нет доступа к панели администратора');
+  const { stats, users } = await api('GET', `/api/admin?q=${encodeURIComponent(search)}`);
+  return `<h2>Статистика</h2>
+    <div class="admin-stats">
+      <div class="card"><b>${stats.users}</b><span>пользователей</span></div>
+      <div class="card"><b>${stats.tweets}</b><span>публикаций</span></div>
+      <div class="card"><b>${stats.comments}</b><span>комментариев</span></div>
+      <div class="card"><b>${stats.views}</b><span>просмотров</span></div>
+    </div>
+    <h2>Префиксы пользователей</h2>
+    <p class="mut admin-help">Префикс отображается красным перед ником. Оставь поле пустым, чтобы убрать его.</p>
+    <form class="admin-search" data-form="admin-search">
+      <input name="search" maxlength="40" value="${esc(search)}" placeholder="Найти пользователя по имени или нику">
+      <button class="solid" type="submit">Найти</button>
+    </form>
+    ${users.map((user) => `<form class="admin-user" data-form="prefix" data-user="${esc(user.username)}">
+      <div class="admin-who"><b>${esc(user.name)}</b><span class="mut">@${esc(user.username)}</span></div>
+      <input name="prefix" maxlength="24" value="${esc(user.prefix)}" aria-label="Префикс для ${esc(user.username)}">
+      <button class="solid" type="submit">Сохранить</button>
+    </form>`).join('') || '<div class="empty">Пользователи не найдены.</div>'}`;
 }
 
 function authView() {
@@ -170,6 +212,7 @@ async function render() {
     const h = location.hash || '';
     if (h.startsWith('#t/')) body = await tweetView(h.slice(3));
     else if (h.startsWith('#u/')) body = await profileView(h.slice(3));
+    else if (h.startsWith('#admin')) body = await adminView(new URLSearchParams(h.split('?')[1] || '').get('q') || '');
     else body = await homeView();
   } catch (err) {
     body = `<div class="empty">${esc(err.message)}. <a href="#">На главную</a></div>`;
@@ -177,6 +220,10 @@ async function render() {
   const note = flash ? `<div class="err">${esc(flash)}</div>` : '';
   flash = '';
   app.innerHTML = header() + note + body;
+  if (focusReply) {
+    focusReply = false;
+    requestAnimationFrame(() => app.querySelector('[data-form="reply"] textarea')?.focus());
+  }
 }
 
 document.addEventListener('click', async (e) => {
@@ -195,7 +242,10 @@ document.addEventListener('click', async (e) => {
       return render();
     }
     if (act === 'open') {
-      location.hash = 't/' + el.dataset.id;
+      focusReply = el.dataset.focusReply === '1';
+      const nextHash = '#t/' + el.dataset.id;
+      if (location.hash === nextHash) return render();
+      location.hash = nextHash;
       return;
     }
     if (act === 'like') {
@@ -236,6 +286,32 @@ document.addEventListener('submit', async (e) => {
       await api('POST', '/api/tweets', { text: d.text });
     } else if (kind === 'reply') {
       await api('POST', `/api/tweets/${f.dataset.id}/comments`, { text: d.text });
+    } else if (kind === 'profile') {
+      const file = f.elements.avatar.files[0];
+      const payload = { name: d.name };
+      if (file) {
+        if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type) || file.size > 512 * 1024) {
+          throw new Error('Выбери PNG, JPG, WEBP или GIF до 512 КБ');
+        }
+        payload.avatar = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+          reader.readAsDataURL(file);
+        });
+      } else if (d.removeAvatar) {
+        payload.avatar = null;
+      }
+      await api('PUT', '/api/profile', payload);
+      flash = 'Профиль обновлён';
+    } else if (kind === 'prefix') {
+      await api('PUT', `/api/admin/users/${encodeURIComponent(f.dataset.user)}/prefix`, { prefix: d.prefix });
+      flash = 'Префикс обновлён';
+    } else if (kind === 'admin-search') {
+      const nextHash = `#admin?q=${encodeURIComponent(d.search || '')}`;
+      if (location.hash === nextHash) return render();
+      location.hash = nextHash;
+      return;
     }
   } catch (err) {
     if (kind === 'login' || kind === 'register') authErr = err.message;
@@ -246,3 +322,10 @@ document.addEventListener('submit', async (e) => {
 
 window.addEventListener('hashchange', render);
 render();
+
+// Обновляем открытую ленту и комментарии, не перезагружая вкладку и не мешая вводу.
+setInterval(() => {
+  const active = document.activeElement;
+  const typing = active && active.matches('input, textarea, select, [contenteditable="true"]');
+  if (document.visibilityState === 'visible' && !typing) render();
+}, 30000);

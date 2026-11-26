@@ -4,11 +4,20 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createServer } = require('../server');
+const { DatabaseSync } = require('node:sqlite');
+const { createServer, openDb, hashPassword } = require('../server');
 
 test('регистрация, твиты, лайки, комментарии, профиль, выход и вход', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttw-test-'));
-  const server = createServer({ dataDir: dir });
+  const bootstrapDb = openDb(path.join(dir, 'ttw.db'));
+  bootstrapDb.prepare('INSERT INTO users (username, name, pass_hash, joined) VALUES (?, ?, ?, ?)').run(
+    'alice',
+    'Алиса',
+    hashPassword('secret1'),
+    Date.now()
+  );
+  bootstrapDb.close();
+  const server = createServer({ dataDir: dir, adminUsername: 'alice' });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -34,12 +43,30 @@ test('регистрация, твиты, лайки, комментарии, п
     r = await call('POST', '/api/tweets', { text: 'без входа' });
     assert.strictEqual(r.status, 401);
 
-    // Регистрация
-    r = await call('POST', '/api/register', { name: 'Алиса', username: 'Alice', password: 'secret1' });
-    assert.strictEqual(r.status, 201);
+    // Вход существующего администратора.
+    r = await call('POST', '/api/login', { username: 'Alice', password: 'secret1' });
+    assert.strictEqual(r.status, 200);
     assert.strictEqual(r.data.user.username, 'alice');
     r = await call('GET', '/api/me');
     assert.strictEqual(r.data.user.name, 'Алиса');
+    assert.strictEqual(r.data.user.isAdmin, true);
+
+    // Профиль: имя и изображение.
+    const avatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/8+0AAAAASUVORK5CYII=';
+    r = await call('PUT', '/api/profile', { name: 'Алиса обновлена', avatar });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.data.user.name, 'Алиса обновлена');
+    assert.strictEqual(r.data.user.avatar, avatar);
+    r = await call('PUT', '/api/profile', { name: 'Алиса' });
+    assert.strictEqual(r.data.user.avatar, avatar);
+
+    // Админка и красный префикс.
+    r = await call('GET', '/api/admin');
+    assert.strictEqual(r.data.stats.users, 1);
+    r = await call('PUT', '/api/admin/users/alice/prefix', { prefix: 'ПРО' });
+    assert.strictEqual(r.data.prefix, 'ПРО');
+    r = await call('GET', '/api/users/alice');
+    assert.strictEqual(r.data.user.prefix, 'ПРО');
 
     r = await call('POST', '/api/register', { name: 'Ещё', username: 'alice', password: 'secret1' });
     assert.strictEqual(r.status, 409);
@@ -64,6 +91,7 @@ test('регистрация, твиты, лайки, комментарии, п
     await call('POST', `/api/tweets/${id}/like`);
 
     // Просмотры
+    await call('POST', `/api/tweets/${id}/view`);
     await call('POST', `/api/tweets/${id}/view`);
     r = await call('GET', `/api/tweets/${id}`);
     assert.strictEqual(r.data.tweet.views, 1);
@@ -101,6 +129,8 @@ test('регистрация, твиты, лайки, комментарии, п
     // Чужой твит нельзя удалить
     await call('POST', '/api/logout');
     await call('POST', '/api/register', { name: 'Боб', username: 'bob', password: 'secret1' });
+    r = await call('GET', '/api/admin');
+    assert.strictEqual(r.status, 403);
     r = await call('DELETE', `/api/tweets/${id}`);
     assert.strictEqual(r.status, 403);
 
@@ -122,5 +152,49 @@ test('регистрация, твиты, лайки, комментарии, п
     server.close();
     server.db.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy database migrates and admin cannot be claimed after startup', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttw-migration-test-'));
+  const file = path.join(dir, 'ttw.db');
+  const oldDb = new DatabaseSync(file);
+  oldDb.exec(`
+    CREATE TABLE users (
+      username TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      pass_hash TEXT NOT NULL,
+      joined INTEGER NOT NULL
+    );
+  `);
+  oldDb.prepare('INSERT INTO users VALUES (?, ?, ?, ?)').run('alice', 'Алиса', hashPassword('secret1'), Date.now());
+  oldDb.close();
+
+  const migrated = openDb(file);
+  const columns = new Set(migrated.prepare('PRAGMA table_info(users)').all().map((column) => column.name));
+  assert.ok(columns.has('avatar'));
+  assert.ok(columns.has('prefix'));
+  assert.strictEqual(migrated.prepare('SELECT name FROM users WHERE username = ?').get('alice').name, 'Алиса');
+  assert.ok(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tweet_views'").get());
+  migrated.close();
+
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttw-admin-guard-'));
+  const server = createServer({ dataDir: emptyDir, adminUsername: 'newadmin' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let r = await fetch(base + '/api/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Admin', username: 'newadmin', password: 'secret1' }),
+    });
+    assert.strictEqual(r.status, 201);
+    r = await fetch(base + '/api/admin', { headers: { Cookie: r.headers.get('set-cookie').split(';')[0] } });
+    assert.strictEqual(r.status, 403);
+  } finally {
+    server.close();
+    server.db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(emptyDir, { recursive: true, force: true });
   }
 });

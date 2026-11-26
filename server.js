@@ -38,7 +38,9 @@ function openDb(file) {
       username TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       pass_hash TEXT NOT NULL,
-      joined INTEGER NOT NULL
+      joined INTEGER NOT NULL,
+      avatar TEXT,
+      prefix TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
@@ -64,9 +66,19 @@ function openDb(file) {
       text TEXT NOT NULL,
       ts INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS tweet_views (
+      tweet_id INTEGER NOT NULL REFERENCES tweets(id) ON DELETE CASCADE,
+      username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+      viewed_at INTEGER NOT NULL,
+      PRIMARY KEY (tweet_id, username)
+    );
     CREATE INDEX IF NOT EXISTS idx_tweets_user ON tweets(username);
     CREATE INDEX IF NOT EXISTS idx_comments_tweet ON comments(tweet_id);
   `);
+  // Add the new profile columns to existing databases without losing user data.
+  const userColumns = new Set(db.prepare('PRAGMA table_info(users)').all().map((column) => column.name));
+  if (!userColumns.has('avatar')) db.exec('ALTER TABLE users ADD COLUMN avatar TEXT');
+  if (!userColumns.has('prefix')) db.exec("ALTER TABLE users ADD COLUMN prefix TEXT NOT NULL DEFAULT ''");
   return db;
 }
 
@@ -107,20 +119,23 @@ function send(res, status, data) {
   res.end(body);
 }
 
-function readJson(req) {
+function readJson(req, maxBytes = 16384) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
+    let tooLarge = false;
     req.on('data', (c) => {
       size += c.length;
-      if (size > 16384) {
+      if (size > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
         reject(new HttpError(413, 'Слишком большой запрос'));
-        req.destroy();
-      } else {
+      } else if (!tooLarge) {
         chunks.push(c);
       }
     });
     req.on('end', () => {
+      if (tooLarge) return;
       if (!chunks.length) return resolve({});
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
@@ -133,15 +148,52 @@ function readJson(req) {
 }
 
 const cleanText = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-const publicUser = (u) => ({ username: u.username, name: u.name, joined: u.joined });
+const publicUser = (u) => ({
+  username: u.username,
+  name: u.name,
+  joined: u.joined,
+  avatar: u.avatar || null,
+  prefix: u.prefix || '',
+});
 const toInt = (s) => {
   const n = Number(s);
   if (!Number.isInteger(n) || n <= 0) throw new HttpError(400, 'Некорректный id');
   return n;
 };
 
+function validateAvatar(value) {
+  if (value === null || value === '') return null;
+  if (typeof value !== 'string' || value.length > 720 * 1024) {
+    throw new HttpError(400, 'Аватар должен быть изображением размером до 512 КБ');
+  }
+  const match = value.match(/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/);
+  if (!match) throw new HttpError(400, 'Поддерживаются PNG, JPG, WEBP и GIF');
+  const bytes = Buffer.from(match[2], 'base64');
+  const validImage =
+    (match[1] === 'image/png' &&
+      bytes.length >= 8 &&
+      bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
+    (match[1] === 'image/jpeg' && bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ||
+    (match[1] === 'image/gif' &&
+      bytes.length >= 6 &&
+      ['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) ||
+    (match[1] === 'image/webp' &&
+      bytes.length >= 12 &&
+      bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      bytes.subarray(8, 12).toString('ascii') === 'WEBP');
+  if (
+    !bytes.length ||
+    bytes.length > 512 * 1024 ||
+    !validImage ||
+    bytes.toString('base64').replace(/=+$/, '') !== match[2].replace(/=+$/, '')
+  ) {
+    throw new HttpError(400, 'Аватар должен быть изображением размером до 512 КБ');
+  }
+  return `data:${match[1]};base64,${match[2]}`;
+}
+
 // Общий запрос твита. Первый параметр: логин текущего пользователя (для поля liked).
-const TWEET_SQL = `SELECT t.id, t.username, t.text, t.ts, t.views, u.name,
+const TWEET_SQL = `SELECT t.id, t.username, t.text, t.ts, t.views, u.name, u.avatar, u.prefix,
     (SELECT COUNT(*) FROM likes l WHERE l.tweet_id = t.id) AS likes,
     (SELECT COUNT(*) FROM comments c WHERE c.tweet_id = t.id) AS comments,
     (SELECT COUNT(*) FROM likes l WHERE l.tweet_id = t.id AND l.username = ?) AS liked
@@ -152,6 +204,8 @@ function fmtTweet(r) {
     id: r.id,
     user: r.username,
     name: r.name,
+    avatar: r.avatar || null,
+    prefix: r.prefix || '',
     text: r.text,
     ts: r.ts,
     views: r.views,
@@ -161,24 +215,38 @@ function fmtTweet(r) {
   };
 }
 function fmtComment(r) {
-  return { id: r.id, user: r.username, name: r.name, text: r.text, ts: r.ts };
+  return {
+    id: r.id,
+    user: r.username,
+    name: r.name,
+    avatar: r.avatar || null,
+    prefix: r.prefix || '',
+    text: r.text,
+    ts: r.ts,
+  };
 }
 
-function createServer({ dataDir = DATA_DIR } = {}) {
+function createServer({ dataDir = DATA_DIR, adminUsername = process.env.ADMIN_USERNAME || '' } = {}) {
   const db = openDb(path.join(dataDir, 'ttw.db'));
+  const configuredAdmin = String(adminUsername).trim().toLowerCase();
+  // Fail closed if the configured admin account does not exist at server startup.
+  const adminAccountExists = Boolean(
+    configuredAdmin && db.prepare('SELECT 1 FROM users WHERE username = ?').get(configuredAdmin)
+  );
+  const isAdmin = (username) => adminAccountExists && username === configuredAdmin;
 
   function getViewer(req) {
     const sid = parseCookies(req).sid;
     if (!sid) return null;
     const row = db
       .prepare(
-        `SELECT u.username, u.name, u.joined, s.created
+        `SELECT u.username, u.name, u.joined, u.avatar, u.prefix, s.created
          FROM sessions s JOIN users u ON u.username = s.username
          WHERE s.token_hash = ?`
       )
       .get(hashToken(sid));
     if (!row || row.created < Date.now() - SESSION_DAYS * 864e5) return null;
-    return publicUser(row);
+    return { ...publicUser(row), isAdmin: isAdmin(row.username) };
   }
 
   function startSession(res, username) {
@@ -250,20 +318,20 @@ function createServer({ dataDir = DATA_DIR } = {}) {
         Date.now()
       );
       startSession(res, username);
-      const row = db.prepare('SELECT username, name, joined FROM users WHERE username = ?').get(username);
-      return send(res, 201, { user: publicUser(row) });
+      const row = db.prepare('SELECT username, name, joined, avatar, prefix FROM users WHERE username = ?').get(username);
+      return send(res, 201, { user: { ...publicUser(row), isAdmin: isAdmin(username) } });
     }
 
     if (m === 'POST' && p === '/api/login') {
       const b = await readJson(req);
       const row = db
-        .prepare('SELECT username, name, joined, pass_hash FROM users WHERE username = ?')
+        .prepare('SELECT username, name, joined, avatar, prefix, pass_hash FROM users WHERE username = ?')
         .get(cleanText(b.username, 100).toLowerCase());
       if (!row || typeof b.password !== 'string' || !checkPassword(b.password, row.pass_hash)) {
         throw new HttpError(401, 'Неверный логин или пароль');
       }
       startSession(res, row.username);
-      return send(res, 200, { user: publicUser(row) });
+      return send(res, 200, { user: { ...publicUser(row), isAdmin: isAdmin(row.username) } });
     }
 
     if (m === 'POST' && p === '/api/logout') {
@@ -271,6 +339,55 @@ function createServer({ dataDir = DATA_DIR } = {}) {
       if (sid) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(sid));
       res.setHeader('Set-Cookie', sessionCookie('', 0));
       return send(res, 200, { ok: true });
+    }
+
+    // --- профиль ---
+    if (m === 'PUT' && p === '/api/profile') {
+      const v = need();
+      const b = await readJson(req, 768 * 1024);
+      const name = cleanText(b.name, 30);
+      if (!name) throw new HttpError(400, 'Укажи имя');
+      const current = db.prepare('SELECT avatar FROM users WHERE username = ?').get(v.username);
+      const avatar = Object.hasOwn(b, 'avatar') ? validateAvatar(b.avatar) : current.avatar;
+      db.prepare('UPDATE users SET name = ?, avatar = ? WHERE username = ?').run(name, avatar, v.username);
+      const row = db.prepare('SELECT username, name, joined, avatar, prefix FROM users WHERE username = ?').get(v.username);
+      return send(res, 200, { user: { ...publicUser(row), isAdmin: isAdmin(v.username) } });
+    }
+
+    // --- панель администратора ---
+    if (m === 'GET' && p === '/api/admin') {
+      const v = need();
+      if (!isAdmin(v.username)) throw new HttpError(403, 'Нет доступа к панели администратора');
+      const stats = db.prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM users) AS users,
+           (SELECT COUNT(*) FROM tweets) AS tweets,
+           (SELECT COUNT(*) FROM comments) AS comments,
+           (SELECT COALESCE(SUM(views), 0) FROM tweets) AS views`
+      ).get();
+      const search = cleanText(url.searchParams.get('q') || '', 40);
+      const users = search
+        ? db.prepare(
+            `SELECT username, name, joined, prefix FROM users
+             WHERE username LIKE ? OR name LIKE ? ORDER BY joined DESC LIMIT 100`
+          ).all(`%${search}%`, `%${search}%`)
+        : db.prepare(
+            'SELECT username, name, joined, prefix FROM users ORDER BY joined DESC LIMIT 100'
+          ).all();
+      return send(res, 200, { stats, users, search });
+    }
+
+    const mp = p.match(/^\/api\/admin\/users\/([^/]+)\/prefix$/);
+    if (mp && m === 'PUT') {
+      const v = need();
+      if (!isAdmin(v.username)) throw new HttpError(403, 'Нет доступа к панели администратора');
+      const username = decodeURIComponent(mp[1]).toLowerCase();
+      const target = db.prepare('SELECT username FROM users WHERE username = ?').get(username);
+      if (!target) throw new HttpError(404, 'Пользователь не найден');
+      const b = await readJson(req);
+      const prefix = cleanText(b.prefix, 24);
+      db.prepare('UPDATE users SET prefix = ? WHERE username = ?').run(prefix, username);
+      return send(res, 200, { username, prefix });
     }
 
     // --- лента и твиты ---
@@ -301,7 +418,7 @@ function createServer({ dataDir = DATA_DIR } = {}) {
         if (!tweet) throw new HttpError(404, 'Твит не найден');
         const comments = db
           .prepare(
-            `SELECT c.id, c.username, c.text, c.ts, u.name
+            `SELECT c.id, c.username, c.text, c.ts, u.name, u.avatar, u.prefix
              FROM comments c JOIN users u ON u.username = c.username
              WHERE c.tweet_id = ? ORDER BY c.ts ASC`
           )
@@ -319,8 +436,12 @@ function createServer({ dataDir = DATA_DIR } = {}) {
       }
 
       if (action === 'view' && m === 'POST') {
+        const v = need();
         if (!exists) throw new HttpError(404, 'Твит не найден');
-        db.prepare('UPDATE tweets SET views = views + 1 WHERE id = ?').run(id);
+        const inserted = db
+          .prepare('INSERT OR IGNORE INTO tweet_views (tweet_id, username, viewed_at) VALUES (?, ?, ?)')
+          .run(id, v.username, Date.now());
+        if (inserted.changes > 0) db.prepare('UPDATE tweets SET views = views + 1 WHERE id = ?').run(id);
         const row = db.prepare('SELECT views FROM tweets WHERE id = ?').get(id);
         return send(res, 200, { views: row.views });
       }
@@ -348,7 +469,7 @@ function createServer({ dataDir = DATA_DIR } = {}) {
           .run(id, v.username, text, Date.now());
         const row = db
           .prepare(
-            `SELECT c.id, c.username, c.text, c.ts, u.name
+            `SELECT c.id, c.username, c.text, c.ts, u.name, u.avatar, u.prefix
              FROM comments c JOIN users u ON u.username = c.username WHERE c.id = ?`
           )
           .get(Number(info.lastInsertRowid));
@@ -373,7 +494,7 @@ function createServer({ dataDir = DATA_DIR } = {}) {
     const mu = p.match(/^\/api\/users\/([^/]+)$/);
     if (mu && m === 'GET') {
       const uname = decodeURIComponent(mu[1]).toLowerCase();
-      const u = db.prepare('SELECT username, name, joined FROM users WHERE username = ?').get(uname);
+      const u = db.prepare('SELECT username, name, joined, avatar, prefix FROM users WHERE username = ?').get(uname);
       if (!u) throw new HttpError(404, 'Пользователь не найден');
       const tweets = db
         .prepare(`${TWEET_SQL} WHERE t.username = ? ORDER BY t.ts DESC LIMIT 100`)
